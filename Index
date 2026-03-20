@@ -1,0 +1,472 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.patches import Patch
+import warnings
+warnings.filterwarnings('ignore')
+
+# ─────────────────────────────────────────────
+#  SAMPLE DATA GENERATOR (replace with real telemetry)
+# ─────────────────────────────────────────────
+def generate_sample_lap_data(lap_distance=5000, noise_level=0.02):
+    """Generate realistic-looking F1 telemetry data for one lap."""
+    np.random.seed(42)
+    distance = np.linspace(0, lap_distance, 2000)
+
+    # Define corner zones (brake zones) as fractions of lap distance
+    brake_zones = [
+        (0.05, 0.10, 0.95), (0.18, 0.23, 0.85), (0.31, 0.36, 0.70),
+        (0.44, 0.49, 0.90), (0.57, 0.62, 0.80), (0.70, 0.74, 0.75),
+        (0.82, 0.87, 0.88), (0.93, 0.97, 0.60),
+    ]
+
+    throttle = np.ones(len(distance))
+    brake    = np.zeros(len(distance))
+    speed    = np.ones(len(distance)) * 300
+
+    for (start, end, intensity) in brake_zones:
+        s_idx = int(start * len(distance))
+        e_idx = int(end   * len(distance))
+        mid   = (s_idx + e_idx) // 2
+
+        # Brake ramp in
+        for i in range(s_idx, mid):
+            t = (i - s_idx) / (mid - s_idx)
+            brake[i]    = intensity * t
+            throttle[i] = max(0, 1 - t * 1.5)
+            speed[i]    = 300 - (300 - (300 * (1 - intensity))) * t
+
+        # Brake ramp out (trail braking)
+        for i in range(mid, e_idx):
+            t = (i - mid) / (e_idx - mid)
+            brake[i]    = intensity * (1 - t * 0.8)
+            throttle[i] = t * 0.6
+            speed[i]    = (300 * (1 - intensity)) + (300 - (300 * (1 - intensity))) * t * 0.5
+
+    # Add noise
+    throttle = np.clip(throttle + np.random.normal(0, noise_level, len(distance)), 0, 1)
+    brake    = np.clip(brake    + np.random.normal(0, noise_level, len(distance)), 0, 1)
+    speed    = np.clip(speed    + np.random.normal(0, 5,           len(distance)), 50, 380)
+
+    gear = np.clip(np.round(speed / 50).astype(int), 1, 8)
+
+    return pd.DataFrame({
+        'distance':  distance,
+        'throttle':  throttle * 100,   # 0–100 %
+        'brake':     brake    * 100,   # 0–100 %
+        'speed':     speed,            # km/h
+        'gear':      gear,
+        'time':      distance / (speed / 3.6),  # seconds
+    })
+
+
+# ─────────────────────────────────────────────
+#  CORE ANALYTICS
+# ─────────────────────────────────────────────
+class F1TelemetryAnalyzer:
+    def __init__(self, driver1_data: pd.DataFrame,
+                       driver2_data: pd.DataFrame = None,
+                       driver1_name: str = "Driver 1",
+                       driver2_name: str = "Driver 2"):
+        self.d1      = driver1_data.copy()
+        self.d2      = driver2_data.copy() if driver2_data is not None else None
+        self.name1   = driver1_name
+        self.name2   = driver2_name
+
+        self._compute_metrics(self.d1)
+        if self.d2 is not None:
+            self._compute_metrics(self.d2)
+
+    # ── computed metrics ──────────────────────
+    def _compute_metrics(self, df: pd.DataFrame):
+        df['full_throttle'] = df['throttle'] > 95
+        df['braking']       = df['brake']    > 5
+        df['coasting']      = (df['throttle'] < 5) & (df['brake'] < 5)
+        df['trail_braking'] = (df['brake'] > 5) & (df['throttle'] > 5)
+
+        # Brake events
+        df['brake_event'] = (df['braking'] & ~df['braking'].shift(1).fillna(False)).cumsum()
+        df.loc[~df['braking'], 'brake_event'] = np.nan
+
+    # ── brake events ──────────────────────────
+    def get_brake_events(self, df: pd.DataFrame) -> pd.DataFrame:
+        events = []
+        in_brake = False
+        start_idx = 0
+
+        for i, row in df.iterrows():
+            if row['brake'] > 5 and not in_brake:
+                in_brake  = True
+                start_idx = i
+            elif row['brake'] <= 5 and in_brake:
+                in_brake = False
+                seg = df.loc[start_idx:i]
+                events.append({
+                    'start_dist':   seg['distance'].iloc<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[0]</a>,
+                    'end_dist':     seg['distance'].iloc[-1],
+                    'duration_m':   seg['distance'].iloc[-1] - seg['distance'].iloc<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[0]</a>,
+                    'max_brake':    seg['brake'].max(),
+                    'avg_brake':    seg['brake'].mean(),
+                    'min_speed':    seg['speed'].min(),
+                    'entry_speed':  seg['speed'].iloc<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[0]</a>,
+                    'exit_speed':   seg['speed'].iloc[-1],
+                    'speed_delta':  seg['speed'].iloc<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[0]</a> - seg['speed'].iloc[-1],
+                })
+        return pd.DataFrame(events)
+
+    # ── summary statistics ────────────────────
+    def summary_stats(self, df: pd.DataFrame) -> dict:
+        total_dist = df['distance'].max()
+        return {
+            'Full Throttle %':    round(df['full_throttle'].mean() * 100, 1),
+            'Braking %':          round(df['braking'].mean()       * 100, 1),
+            'Coasting %':         round(df['coasting'].mean()       * 100, 1),
+            'Trail Braking %':    round(df['trail_braking'].mean() * 100, 1),
+            'Avg Throttle':       round(df['throttle'].mean(), 1),
+            'Avg Brake Press':    round(df['brake'].mean(), 1),
+            'Max Brake Press':    round(df['brake'].max(), 1),
+            'Top Speed (km/h)':   round(df['speed'].max(), 1),
+            'Avg Speed (km/h)':   round(df['speed'].mean(), 1),
+            'Brake Events':       int(df['braking'].diff().clip(0).sum()),
+        }
+
+    # ─────────────────────────────────────────
+    #  MAIN DASHBOARD
+    # ─────────────────────────────────────────
+    def plot_dashboard(self):
+        fig = plt.figure(figsize=(22, 18), facecolor='#0a0a0a')
+        fig.suptitle('🏎  F1 BRAKE & THROTTLE TELEMETRY ANALYZER',
+                     fontsize=20, fontweight='bold',
+                     color='white', y=0.98)
+
+        gs = gridspec.GridSpec(5, 3, figure=fig,
+                               hspace=0.45, wspace=0.35,
+                               top=0.94, bottom=0.04,
+                               left=0.06, right=0.97)
+
+        c1, c2 = '#FF1E00', '#00D2FF'   # red / cyan
+
+        # ── Row 0 : Throttle trace ────────────
+        ax_thr = fig.add_subplot(gs[0, :])
+        self._plot_trace(ax_thr, 'throttle', 'THROTTLE (%)', c1, c2)
+
+        # ── Row 1 : Brake trace ───────────────
+        ax_brk = fig.add_subplot(gs[1, :])
+        self._plot_trace(ax_brk, 'brake', 'BRAKE PRESSURE (%)', '#FF6B00', '#00FFB3')
+
+        # ── Row 2 : Speed trace ───────────────
+        ax_spd = fig.add_subplot(gs[2, :])
+        self._plot_trace(ax_spd, 'speed', 'SPEED (km/h)', c1, c2)
+        ax_spd.set_xlabel('Distance (m)', color='white', fontsize=10)
+
+        # ── Row 3 : Histograms ────────────────
+        ax_h1 = fig.add_subplot(gs[3, 0])
+        ax_h2 = fig.add_subplot(gs[3, 1])
+        ax_h3 = fig.add_subplot(gs[3, 2])
+        self._plot_histogram(ax_h1, 'throttle', 'Throttle Distribution', c1, c2)
+        self._plot_histogram(ax_h2, 'brake',    'Brake Distribution',    '#FF6B00', '#00FFB3')
+        self._plot_histogram(ax_h3, 'speed',    'Speed Distribution',    '#9B59B6', '#F1C40F')
+
+        # ── Row 4 : Stats table + pie + brake scatter ──
+        ax_tbl = fig.add_subplot(gs[4, 0])
+        ax_pie = fig.add_subplot(gs[4, 1])
+        ax_sct = fig.add_subplot(gs[4, 2])
+        self._plot_stats_table(ax_tbl)
+        self._plot_usage_pie(ax_pie)
+        self._plot_brake_vs_speed(ax_sct)
+
+        plt.savefig('f1_telemetry_dashboard.png', dpi=150,
+                    bbox_inches='tight', facecolor='#0a0a0a')
+        plt.show()
+        print("✅  Dashboard saved → f1_telemetry_dashboard.png")
+
+    # ── helpers ───────────────────────────────
+    def _style_ax(self, ax):
+        ax.set_facecolor('#111111')
+        ax.tick_params(colors='white', labelsize=8)
+        ax.yaxis.label.set_color('white')
+        ax.xaxis.label.set_color('white')
+        ax.title.set_color('white')
+        for spine in ax.spines.values():
+            spine.set_edgecolor('#333333')
+
+    def _plot_trace(self, ax, col, ylabel, col1, col2):
+        self._style_ax(ax)
+        ax.plot(self.d1['distance'], self.d1[col],
+                color=col1, lw=1.2, label=self.name1, alpha=0.9)
+        if self.d2 is not None:
+            ax.plot(self.d2['distance'], self.d2[col],
+                    color=col2, lw=1.2, label=self.name2, alpha=0.7,
+                    linestyle='--')
+        ax.set_ylabel(ylabel, fontsize=9)
+        ax.legend(fontsize=8, facecolor='#222222', labelcolor='white',
+                  loc='upper right')
+        ax.grid(True, alpha=0.15, color='white')
+        ax.set_xlim(self.d1['distance'].min(), self.d1['distance'].max())
+
+        # Fill under curve
+        ax.fill_between(self.d1['distance'], self.d1[col],
+                        alpha=0.15, color=col1)
+
+    def _plot_histogram(self, ax, col, title, col1, col2):
+        self._style_ax(ax)
+        ax.set_title(title, fontsize=9, fontweight='bold')
+        ax.hist(self.d1[col], bins=40, color=col1,
+                alpha=0.7, label=self.name1, density=True)
+        if self.d2 is not None:
+            ax.hist(self.d2[col], bins=40, color=col2,
+                    alpha=0.6, label=self.name2, density=True, linestyle='--',
+                    histtype='step', lw=1.5)
+        ax.legend(fontsize=7, facecolor='#222222', labelcolor='white')
+        ax.set_xlabel(col.capitalize(), color='white', fontsize=8)
+        ax.set_ylabel('Density', color='white', fontsize=8)
+        ax.grid(True, alpha=0.15, color='white')
+
+    def _plot_stats_table(self, ax):
+        ax.set_facecolor('#111111')
+        ax.axis('off')
+        ax.set_title('LAP STATISTICS', color='white',
+                     fontsize=10, fontweight='bold')
+
+        s1 = self.summary_stats(self.d1)
+        headers = ['Metric', self.name1]
+        rows    = [[k, str(v)] for k, v in s1.items()]
+
+        if self.d2 is not None:
+            s2 = self.summary_stats(self.d2)
+            headers.append(self.name2)
+            rows = [[k, str(v), str(s2[k])] for k, v in s1.items()]
+
+        table = ax.table(cellText=rows, colLabels=headers,
+                         loc='center', cellLoc='center')
+        table.auto_set_font_size(False)
+        table.set_fontsize(7.5)
+        table.scale(1, 1.4)
+
+        for (r, c), cell in table.get_celld().items():
+            if r == 0:
+                cell.set_facecolor('#FF1E00')
+                cell.set_text_props(color='white', fontweight='bold')
+            elif r % 2 == 0:
+                cell.set_facecolor('#1a1a1a')
+                cell.set_text_props(color='white')
+            else:
+                cell.set_facecolor('#222222')
+                cell.set_text_props(color='#cccccc')
+            cell.set_edgecolor('#333333')
+
+    def _plot_usage_pie(self, ax):
+        ax.set_facecolor('#111111')
+        ax.set_title('INPUT USAGE BREAKDOWN', color='white',
+                     fontsize=10, fontweight='bold')
+        s = self.summary_stats(self.d1)
+        labels = ['Full Throttle', 'Braking', 'Coasting', 'Trail Braking']
+        sizes  = [
+            s['Full Throttle %'], s['Braking %'],
+            s['Coasting %'],      s['Trail Braking %'],
+        ]
+        colors  = ['#00D2FF', '#FF1E00', '#888888', '#FF6B00']
+        explode = [0.04] * 4
+
+        wedges, texts, autotexts = ax.pie(
+            sizes, labels=labels, colors=colors,
+            explode=explode, autopct='%1.1f%%',
+            textprops={'color': 'white', 'fontsize': 7},
+            pctdistance=0.75,
+        )
+        for at in autotexts:
+            at.set_fontsize(7)
+
+    def _plot_brake_vs_speed(self, ax):
+        self._style_ax(ax)
+        ax.set_title('BRAKE PRESSURE vs SPEED', fontsize=9, fontweight='bold')
+        sc = ax.scatter(self.d1['speed'], self.d1['brake'],
+                        c=self.d1['throttle'], cmap='RdYlGn',
+                        s=3, alpha=0.6, vmin=0, vmax=100)
+        ax.set_xlabel('Speed (km/h)', fontsize=8)
+        ax.set_ylabel('Brake Pressure (%)', fontsize=8)
+        cbar = plt.colorbar(sc, ax=ax)
+        cbar.set_label('Throttle %', color='white', fontsize=7)
+        cbar.ax.yaxis.set_tick_params(color='white')
+        plt.setp(cbar.ax.yaxis.get_ticklabels(), color='white', fontsize=7)
+        ax.grid(True, alpha=0.15, color='white')
+
+    # ─────────────────────────────────────────
+    #  BRAKE ZONE DEEP DIVE
+    # ─────────────────────────────────────────
+    def plot_brake_zones(self):
+        events1 = self.get_brake_events(self.d1)
+        if events1.empty:
+            print("No brake events detected.")
+            return
+
+        fig, axes = plt.subplots(2, 2, figsize=(16, 10), facecolor='#0a0a0a')
+        fig.suptitle('🔴  BRAKE ZONE ANALYSIS', fontsize=16,
+                     fontweight='bold', color='white')
+
+        axes = axes.flatten()
+        for ax in axes:
+            ax.set_facecolor('#111111')
+            ax.tick_params(colors='white')
+            for spine in ax.spines.values():
+                spine.set_edgecolor('#333333')
+
+        # Max brake per zone
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[0]</a>.bar(range(len(events1)), events1['max_brake'],
+                    color='#FF1E00', alpha=0.85, edgecolor='#FF6666')
+        if self.d2 is not None:
+            events2 = self.get_brake_events(self.d2)
+            n = min(len(events1), len(events2))
+            axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[0]</a>.bar(np.arange(n) + 0.4, events2['max_brake'][:n],
+                        color='#00D2FF', alpha=0.75, width=0.4,
+                        edgecolor='#66EEFF', label=self.name2)
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[0]</a>.set_title('Max Brake Pressure per Zone',   color='white', fontweight='bold')
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[0]</a>.set_xlabel('Brake Zone #',                 color='white')
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[0]</a>.set_ylabel('Brake Pressure (%)',           color='white')
+
+        # Brake distance per zone
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[1]</a>.barh(range(len(events1)), events1['duration_m'],
+                     color='#FF6B00', alpha=0.85)
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[1]</a>.set_title('Brake Zone Length (m)',         color='white', fontweight='bold')
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[1]</a>.set_xlabel('Distance (m)',                 color='white')
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[1]</a>.set_ylabel('Brake Zone #',                 color='white')
+
+        # Entry vs exit speed
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[2]</a>.scatter(events1['entry_speed'], events1['exit_speed'],
+                        s=80, c='#FF1E00', zorder=5, label=self.name1)
+        if self.d2 is not None and not events2.empty:
+            axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[2]</a>.scatter(events2['entry_speed'], events2['exit_speed'],
+                            s=80, c='#00D2FF', zorder=5, marker='^',
+                            label=self.name2)
+        lims = [0, max(events1['entry_speed'].max(), 320)]
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[2]</a>.plot(lims, lims, 'w--', alpha=0.3, lw=1)
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[2]</a>.set_title('Entry Speed vs Exit Speed',    color='white', fontweight='bold')
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[2]</a>.set_xlabel('Entry Speed (km/h)',          color='white')
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[2]</a>.set_ylabel('Exit Speed (km/h)',           color='white')
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[2]</a>.legend(facecolor='#222222', labelcolor='white', fontsize=8)
+
+        # Speed delta
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[3]</a>.bar(range(len(events1)), events1['speed_delta'],
+                    color='#9B59B6', alpha=0.85)
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[3]</a>.set_title('Speed Reduction per Brake Zone', color='white', fontweight='bold')
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[3]</a>.set_xlabel('Brake Zone #',                  color='white')
+        axes<a href="" class="citation-link" target="_blank" style="vertical-align: super; font-size: 0.8em; margin-left: 3px;">[3]</a>.set_ylabel('Δ Speed (km/h)',                color='white')
+
+        for ax in axes:
+            ax.grid(True, alpha=0.15, color='white')
+            ax.tick_params(colors='white', labelsize=8)
+            ax.yaxis.label.set_color('white')
+            ax.xaxis.label.set_color('white')
+
+        plt.tight_layout()
+        plt.savefig('f1_brake_zones.png', dpi=150,
+                    bbox_inches='tight', facecolor='#0a0a0a')
+        plt.show()
+        print("✅  Brake zone analysis saved → f1_brake_zones.png")
+
+    # ─────────────────────────────────────────
+    #  DRIVER COMPARISON DELTA
+    # ─────────────────────────────────────────
+    def plot_driver_delta(self):
+        if self.d2 is None:
+            print("⚠  Need two drivers for comparison.")
+            return
+
+        fig, axes = plt.subplots(3, 1, figsize=(18, 10), facecolor='#0a0a0a')
+        fig.suptitle(f'📊  {self.name1} vs {self.name2} — DELTA COMPARISON',
+                     fontsize=14, fontweight='bold', color='white')
+
+        dist = self.d1['distance']
+        pairs = [
+            ('throttle', 'THROTTLE DELTA (%)',     '#00D2FF'),
+            ('brake',    'BRAKE DELTA (%)',         '#FF6B00'),
+            ('speed',    'SPEED DELTA (km/h)',      '#F1C40F'),
+        ]
+
+        for ax, (col, lbl, clr) in zip(axes, pairs):
+            ax.set_facecolor('#111111')
+            delta = self.d1[col].values - np.interp(
+                dist, self.d2['distance'], self.d2[col])
+            ax.plot(dist, delta, color=clr, lw=1, alpha=0.9)
+            ax.fill_between(dist, delta, where=(delta > 0),
+                            alpha=0.25, color='#FF1E00',
+                            label=f'{self.name1} ahead')
+            ax.fill_between(dist, delta, where=(delta < 0),
+                            alpha=0.25, color='#00D2FF',
+                            label=f'{self.name2} ahead')
+            ax.axhline(0, color='white', lw=0.8, linestyle='--', alpha=0.5)
+            ax.set_ylabel(lbl, color='white', fontsize=9)
+            ax.legend(fontsize=8, facecolor='#222222', labelcolor='white')
+            ax.grid(True, alpha=0.15, color='white')
+            ax.tick_params(colors='white', labelsize=8)
+            for spine in ax.spines.values():
+                spine.set_edgecolor('#333333')
+
+        axes[-1].set_xlabel('Distance (m)', color='white', fontsize=10)
+        plt.tight_layout()
+        plt.savefig('f1_driver_delta.png', dpi=150,
+                    bbox_inches='tight', facecolor='#0a0a0a')
+        plt.show()
+        print("✅  Driver delta saved → f1_driver_delta.png")
+
+    # ─────────────────────────────────────────
+    #  PRINT REPORT
+    # ─────────────────────────────────────────
+    def print_report(self):
+        line = "═" * 55
+        print(f"\n{line}")
+        print(f"  🏎  F1 TELEMETRY ANALYSIS REPORT")
+        print(f"{line}")
+
+        for name, df in [(self.name1, self.d1),
+                         (self.name2, self.d2) if self.d2 is not None
+                                               else (None, None)]:
+            if df is None:
+                continue
+            s = self.summary_stats(df)
+            print(f"\n  Driver: {name}")
+            print(f"  {'─'*40}")
+            for k, v in s.items():
+                print(f"  {k:<25} {v}")
+
+            events = self.get_brake_events(df)
+            if not events.empty:
+                print(f"\n  🔴  Brake Zones Detected: {len(events)}")
+                print(f"  Hardest brake:  {events['max_brake'].max():.1f} %"
+                      f"  @ {events.loc[events['max_brake'].idxmax(),'start_dist']:.0f} m")
+                print(f"  Longest zone:   {events['duration_m'].max():.0f} m")
+                print(f"  Avg entry spd:  {events['entry_speed'].mean():.1f} km/h")
+                print(f"  Avg speed Δ:    {events['speed_delta'].mean():.1f} km/h")
+
+        print(f"\n{line}\n")
+
+
+# ─────────────────────────────────────────────
+#  MAIN — run everything
+# ─────────────────────────────────────────────
+if __name__ == "__main__":
+    print("🏎  Loading telemetry data …")
+
+    # Generate two "drivers" with slightly different styles
+    lap_d1 = generate_sample_lap_data(noise_level=0.015)
+    lap_d2 = generate_sample_lap_data(noise_level=0.025)
+
+    # Give driver 2 slightly different braking style
+    lap_d2['throttle'] = np.clip(lap_d2['throttle'] * 0.97 + 2, 0, 100)
+    lap_d2['brake']    = np.clip(lap_d2['brake']    * 1.05,     0, 100)
+    lap_d2['speed']    = np.clip(lap_d2['speed']    * 0.99,    50, 380)
+
+    analyzer = F1TelemetryAnalyzer(
+        driver1_data = lap_d1,
+        driver2_data = lap_d2,
+        driver1_name = "VER",
+        driver2_name = "LEC",
+    )
+
+    analyzer.print_report()       # Console report
+    analyzer.plot_dashboard()     # Full telemetry dashboard
+    analyzer.plot_brake_zones()   # Brake zone deep dive
+    analyzer.plot_driver_delta()  # Driver-vs-driver delta
+
